@@ -16,10 +16,13 @@ dataloggers. Every dataset flowing through the package is inherently
 | [Home](Home.md) | Overview, repository map, navigation, glossary |
 | [Getting Started](Getting-Started.md) | Install, first load, fluent queries, wind analysis, dev workflow |
 | [API Reference](API-Reference.md) | Public methods, signatures, and parameter tables |
+| [CLI Reference](CLI-Reference.md) | Command-line commands, source locations, and argument details |
+| [Queries](Queries.md) | Complete `Query` method index with argument types and defaults |
 | [Data Columns](Data-Columns.md) | Per-column dictionary for the datalogger's TOA5 / CSV output — meaning, units, and onboard processing |
 | [Wind Analysis](Wind-Analysis.md) | Sector / quadrant tables, bearing normalisation, `add_wind_direction` / `add_wind_quadrant` contracts |
 | [Logging](Logging.md) | Sink layout, retention, runtime toggles, `ENABLE_LOG` contract |
 | [Exceptions](Exceptions.md) | Hierarchy, auto-log behaviour, soft vs hard failures, catching patterns |
+| [Multi-GAS plotting](Plot.md) | Six-hour and selected-column APIs, CLI, date filters, captions, and exports |
 
 > Additional pages (e.g. `Data-Loading.md`, `Query-API.md`,
 > `Caching.md`, `Contributing.md`) will be added as the packages /
@@ -34,6 +37,7 @@ dataloggers. Every dataset flowing through the package is inherently
 multigas/
 ├── src/multigas/                # Package (src layout)
 │   ├── __init__.py              # Public exports: read_file, DataLoader, version
+│   ├── cli/                     # normalize, standard plot and plot columns CLI
 │   ├── logging.py               # Preconfigured loguru logger + toggles
 │   ├── config/                  # Configuration (stub)
 │   ├── core/
@@ -47,12 +51,19 @@ multigas/
 │   │   ├── __init__.py          # Re-exports DataLoader, MultiGasData
 │   │   ├── loader.py            # DataLoader — file I/O, normalisation, joblib cache
 │   │   └── multigas_data.py     # MultiGasData — DataFrame + provenance wrapper (extends Query)
+│   ├── plot/
+│   │   ├── __init__.py          # Lazy Plot, plot_columns, plot_completeness exports
+│   │   ├── columns.py           # Selected-column observation-only renderers
+│   │   ├── dimensions.py        # Size validation and shared layout budgets
+│   │   ├── plot.py              # Standard six-hour plotting API
+│   │   ├── six_hours.py         # Ten-panel layout and renderers
+│   │   └── plot_completeness.py # plot_completeness — daily-completeness PNG
 │   └── utils/
 │       ├── __init__.py          # Docstring-only; import helpers directly
 │       ├── path.py              # ensure_dir
-│       ├── cache.py             # get_cache_key / get_cache_path / save_cache / clear_cache
+│       ├── cache.py             # get_cache_key / get_cache_path / save_cache / load_cache / clear_cache
 │       ├── validation.py        # check_columns_exist, validate_dataframe_column, check_sampling_consistency
-│       └── dataframe.py         # to_datetime_index, get_dates, convert_to_wind_*
+│       └── dataframe.py         # to_datetime_index, get_dates, convert_to_wind_*, calculate_completeness, count_csv_rows
 ├── tests/                       # Pytest suite (and where all test output belongs)
 ├── wiki/                        # This documentation
 ├── changelogs/                  # Daily task log (git-ignored, local only)
@@ -69,16 +80,19 @@ multigas/
 
 ```mermaid
 flowchart TD
-    A["Source file<br/>(TOA5 / CSV)"] --> B["read_file()<br/>multigas.core.io"]
+    A["Source file<br/>(TOA5 / CSV)"] --> CLI["multigas normalize<br/>Click + Rich"]
+    CLI --> B["read_file()<br/>multigas.core.io"]
+    A --> B
     A --> C["DataLoader.load()<br/>multigas.data.loader"]
     B --> C
     C --> D{Cache hit?}
     D -->|yes| E["joblib cache<br/>(.pkl)"]
     D -->|no| F["_load_csv()<br/>TOA5 detect --> pandas.read_csv"]
-    F --> G["_normalize()<br/>NaN sentinels --> numeric coercion"]
-    G --> E
+    F --> G["_normalize()<br/>NaN sentinels --> dedupe --> numeric coercion"]
+    G --> S["check_sampling_consistency()<br/>(sampling-interval types)"]
+    S --> E
     E --> H["MultiGasData<br/>(class wrapping df + metadata)"]
-    G --> H
+    S --> H
     H --> I["Query API<br/>select_/where_/get / add_wind_*"]
     I --> J["pd.DataFrame result"]
 ```
@@ -87,6 +101,8 @@ Public entry points live at the top of the package:
 
 - **`multigas.read_file`** — one-call convenience wrapper.
 - **`multigas.DataLoader`** — full-control loader with cache management.
+- **`multigas normalize`** — terminal command to normalize a source file and
+  write its normalized CSV under the output directory.
 
 Both return a **`MultiGasData`** — a class (from
 `multigas.data.multigas_data`) that wraps the loaded DataFrame together
@@ -138,6 +154,9 @@ ds = loader.load("data/site_a.dat", dataset_type="1min")
 ```bash
 uv sync                                     # install deps (including dev)
 uv run main.py                              # run entry point
+uv run multigas --help                      # CLI commands
+uv run multigas normalize data/site_a.dat --dataset-type 1min
+uv run multigas plot data/site_a.csv --dataset-type 6h
 uv run ruff check --fix src/                # lint + auto-fix
 uvx ty check src/                           # type check
 uv run pytest tests/                        # run test suite
@@ -151,11 +170,12 @@ uv run pytest tests/test_imports.py -v      # circular-import check
 | Term | Meaning |
 |---|---|
 | **TOA5** | Campbell Scientific LoggerNet ASCII table format — a first-line `"TOA5"` marker followed by header, units, sampling, and data rows |
-| **DatasetType** | Enum whose string values are pandas frequency aliases (`"1s"`, `"2s"`, `"6h"`, `"1min"`) plus categorical modes (`"zero"`, `"span"`, `"wx"`) |
+| **DatasetType** | Enum whose string values are pandas frequency aliases (`"1s"`, `"2s"`, `"6h"`, `"1min"`) plus categorical modes (`"zero"`, `"span"`, `"wx"`). Exposes `.total_data` (expected records per day for sampling-interval members) and `.label` (hyphenated form such as `"one-minute"`, used as a path segment by `extract_daily`) |
 | **MultiGasData** | Class wrapping a loaded DataFrame + provenance metadata; lives in `multigas.data.multigas_data` and extends `Query` so all fluent helpers live directly on the result |
 | **Query** | Mixin providing fluent column selection, row filtering, and null / empty inspection. Mutates its working `df` in place; `df_original` is the pristine copy restored by `refresh()` |
 | **COMPARATOR** | List of accepted comparator aliases for `Query.where()` — symbolic (`">="`), English (`"greater than"`), and Indonesian (`"lebih besar sama dengan"`) |
-| **normalise** | Replace `"NAN"` / `"NaN"` / `""` string sentinels with `np.nan` and coerce object-dtype columns to numeric where possible |
+| **normalise** | Replace `"NAN"` / `"NaN"` / `""` string sentinels with `np.nan`, drop rows with a missing `RECORD`, drop rows with a duplicated `TIMESTAMP` (keeping the last), and coerce object-dtype columns to numeric where possible. For sampling-interval `DatasetType`s the loader then keeps only rows whose spacing matches the expected interval (`check_sampling_consistency`) |
+| **completeness** | Per-day row count divided by `DatasetType.total_data`, as a percentage capped at `100`. Produced by `extract_daily` and plotted by `plot_completeness` |
 | **cache** | On-disk `joblib` pickle keyed by `md5(absolute_path + mtime)`; stored under `output/cache/*.pkl`. Stale or corrupted entries are dropped transparently |
 | **ENABLE_LOG** | Environment variable (`"true"`/`"false"`) that gates loguru handler registration in `multigas.logging` |
 
